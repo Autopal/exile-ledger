@@ -1,0 +1,48 @@
+// Builds a search link for the official trade site. Nothing is sent by the
+// app itself: the search only runs when you open the link in your browser.
+
+export function tradeUrl(item, league, picked, tolerance, atLeast) {
+  const type = {};
+  const query = { status: { option: "securable" }, stats: [], filters: {} };
+
+  if (item.rarity === "Unique" && item.identified) {
+    query.name = item.name;
+    query.type = item.base;
+  } else if (item.rarity === "Rare" && item.category && !item.category.startsWith("map.")) {
+    // Any base of the same kind: the mods are what set the price.
+    type.category = { option: item.category };
+    type.rarity = { option: "nonunique" };
+  } else {
+    if (item.base) query.type = item.base;
+    else if (item.category) type.category = { option: item.category };
+    if (item.rarity === "Unique") type.rarity = { option: "unique" };
+    if (item.rarity === "Normal" && item.itemLevel >= 75) type.ilvl = { min: item.itemLevel };
+  }
+  if (Object.keys(type).length) query.filters.type_filters = { filters: type };
+  if (item.tier) query.filters.map_filters = { filters: { map_tier: { min: item.tier } } };
+
+  const filter = (mod, id) => {
+    if (mod.value === null) return { id };
+    const slack = Math.abs(mod.value) * tolerance;
+    return { id, value: mod.low ? { max: round(mod.value + slack) } : { min: round(mod.value - slack) } };
+  };
+  const simple = picked.filter((m) => m.ids.length === 1);
+  const split = picked.filter((m) => m.ids.length > 1);
+  if (simple.length) {
+    const need = Math.min(Math.max(atLeast - split.length, 1), simple.length);
+    query.stats.push({
+      type: "count",
+      value: { min: need },
+      filters: simple.map((m) => filter(m, m.ids[0])),
+    });
+  }
+  for (const m of split) {
+    query.stats.push({ type: "count", value: { min: 1 }, filters: m.ids.map((id) => filter(m, id)) });
+  }
+  if (!query.stats.length) query.stats.push({ type: "and", filters: [] });
+
+  const q = JSON.stringify({ query, sort: { price: "asc" } });
+  return `https://www.pathofexile.com/trade2/search/poe2/${encodeURIComponent(league)}?q=${encodeURIComponent(q)}`;
+}
+
+const round = (n) => Math.round(n * 10) / 10;

@@ -1,0 +1,92 @@
+export const VERSION = "0.3.0";
+const USER_AGENT = `exile-ledger/${VERSION} (personal PoE2 price ledger)`;
+const MAX_BODY = 20 * 1024 * 1024;
+
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const pausedUntil = new Map<string, number>();
+
+async function request(url: string, headers: Record<string, string> = {}): Promise<Response> {
+  const host = new URL(url).host;
+  const wait = (pausedUntil.get(host) ?? 0) - Date.now();
+  if (wait > 0) throw new Error(`paused for ${Math.ceil(wait / 1000)}s after a rate limit`);
+  const r = await fetch(url, {
+    headers: { "user-agent": USER_AGENT, accept: "application/json", ...headers },
+    redirect: "error",
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (r.status === 429 || r.status === 403 || r.status >= 500) {
+    await r.body?.cancel();
+    const s = Number(r.headers.get("retry-after"));
+    pausedUntil.set(host, Date.now() + Math.min(Math.max(s || 300, 60), 86400) * 1000);
+    throw new Error(`HTTP ${r.status}, backing off`);
+  }
+  if (!r.ok && r.status !== 304) {
+    await r.body?.cancel();
+    throw new Error(`HTTP ${r.status}`);
+  }
+  return r;
+}
+
+/** A short reason fit for the page; parser and socket errors are noise there. */
+export function reason(e: unknown): string {
+  const m = (e as Error).message;
+  return /^(HTTP|paused|unexpected|response)/.test(m) ? m : "no usable answer";
+}
+
+async function body(r: Response): Promise<string> {
+  let size = 0;
+  const limit = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, c) {
+      size += chunk.byteLength;
+      if (size > MAX_BODY) c.error(new Error("response too large"));
+      else c.enqueue(chunk);
+    },
+  });
+  return await new Response(r.body?.pipeThrough(limit)).text();
+}
+
+// deno-lint-ignore no-explicit-any
+export async function fetchJson(url: string): Promise<any> {
+  return JSON.parse(await body(await request(url)));
+}
+
+/** Like fetchJson, but keeps a copy on disk and revalidates it with its ETag.
+ *  `parse` throws on a bad answer, so only good ones are kept. */
+export async function fetchCached<T>(
+  url: string,
+  dir: string,
+  ttl: number,
+  // deno-lint-ignore no-explicit-any
+  parse: (raw: any) => T,
+): Promise<T> {
+  const hash = await sha256(url);
+  const file = `${dir}/cache-${hash.slice(0, 24)}.json`;
+  const old = await readJson<{ at: number; etag: string | null; text: string }>(file);
+  if (old && Date.now() - old.at < ttl) return parse(JSON.parse(old.text));
+  const r = await request(url, old?.etag ? { "if-none-match": old.etag } : {});
+  const text = r.status === 304 && old ? old.text : await body(r);
+  const data = parse(JSON.parse(text));
+  await writeJson(file, { at: Date.now(), etag: r.headers.get("etag") ?? old?.etag ?? null, text });
+  return data;
+}
+
+export async function sha256(s: string): Promise<string> {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function readJson<T>(path: string): Promise<T | null> {
+  try {
+    return JSON.parse(await Deno.readTextFile(path));
+  } catch {
+    return null;
+  }
+}
+
+/** Write to a temporary file, then rename, so a crash never leaves half a file. */
+export async function writeJson(path: string, data: unknown) {
+  const tmp = `${path}.${crypto.randomUUID()}.tmp`;
+  await Deno.writeTextFile(tmp, JSON.stringify(data), { mode: 0o600 });
+  await Deno.rename(tmp, path);
+}

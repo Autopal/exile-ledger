@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Start Exile Ledger:      exile-ledger
+# Reopen the page:         exile-ledger open   (or start it again)
+set -euo pipefail
+app="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+data="${XDG_DATA_HOME:-$HOME/.local/share}/exile-ledger"
+port="${EXILE_LEDGER_PORT:-27821}"
+helper=(/usr/bin/python3 -I "$app/helper/copy_helper.py" --data "$data" --port "$port")
+
+case "${1:-}" in
+  open) exec "${helper[@]}" --open ;;
+  "" | --no-open) ;;
+  *) echo "Usage: exile-ledger [open]"; exit 2 ;;
+esac
+deno="$app/runtime/deno" # included in the downloads
+[[ -x "$deno" ]] || deno="$(command -v deno)" || { echo "Exile Ledger needs Deno: https://deno.com" >&2; exit 1; }
+/usr/bin/python3 -I -c 'import Xlib' 2>/dev/null || {
+  echo "Exile Ledger needs python3-xlib (python-xlib on some systems)" >&2; exit 1; }
+if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+  echo "Exile Ledger is already running. Opening its page."
+  exec "${helper[@]}" --open
+fi
+install -d -m 700 "$data"
+data="$(realpath "$data")" # permissions below need real paths, not links
+if [[ "$app$data" == *,* ]]; then
+  echo "Deno can't handle a comma in a folder name. Move Exile Ledger somewhere else." >&2; exit 1
+fi
+
+# The server may read this folder, use its data folder, and reach two sites.
+# It cannot run programs, read other files or see environment variables.
+DENO_NO_UPDATE_CHECK=1 "$deno" run --no-prompt --no-remote --no-npm --no-config \
+  --allow-net="127.0.0.1:$port,web.poecdn.com:443,poe.ninja:443" \
+  --allow-read="$app,$data" --allow-write="$data" \
+  "$app/src/server.ts" "$data" "$port" &
+server=$!
+trap 'kill $server ${copy:-} 2>/dev/null || true' EXIT
+sleep 1
+kill -0 $server 2>/dev/null || exit 1 # it has said why
+"${helper[@]}" &
+copy=$!
+[[ "${1:-}" == --no-open ]] || "${helper[@]}" --open
+wait -n $server $copy || true
+if kill -0 $server 2>/dev/null; then
+  echo "Automatic copying stopped. You can still paste items into the page with Ctrl+V." >&2
+  wait $server
+fi

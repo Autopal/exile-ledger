@@ -1,0 +1,103 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: scripts/package.sh
+      - name: Check and test the code
+        run: |
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
+          deno="$RUNNER_TEMP/exile-ledger/app/runtime/deno"
+          $deno check src/server.ts windows/helper.ts tests/*.ts
+          $deno lint src web tests windows
+          $deno test --allow-read=. tests/
+          shellcheck exile-ledger linux/install.sh scripts/package.sh art/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: dist, path: dist }
+
+  linux:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: dist }
+      - name: Install, start, uninstall
+        run: |
+          tar -xzf *.tar.gz
+          if ./exile-ledger/install.sh --desktop=no; then echo "should have asked for python3-xlib"; exit 1; fi
+          sudo apt-get update -q && sudo apt-get install -qy python3-xlib xvfb desktop-file-utils
+          mkdir -p ~/Desktop
+          ./exile-ledger/install.sh --desktop=yes
+          rm -rf exile-ledger
+          desktop-file-validate ~/.local/share/applications/exile-ledger.desktop
+          test -x ~/Desktop/exile-ledger.desktop
+          xvfb-run -a ~/.local/bin/exile-ledger --no-open >log.txt 2>&1 &
+          for i in $(seq 30); do grep -q Ready log.txt && break; sleep 1; done
+          cat log.txt
+          grep -q Ready log.txt
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:27821/)" = 401
+          ~/.local/lib/exile-ledger/linux/install.sh --uninstall
+          test ! -e ~/.local/lib/exile-ledger && test ! -e ~/Desktop/exile-ledger.desktop
+
+  windows:
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, path: source }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: dist }
+      - name: Install, start, copy items, uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Check($what, $ok) { if ($ok) { "ok   $what" } else { throw "FAIL $what" } }
+          Expand-Archive (Get-Item *.zip) 'new & folder'
+          cmd /c '"new & folder\Exile Ledger\Install.cmd" -Desktop yes -NoStart <nul'
+          Check 'install' ($LASTEXITCODE -eq 0)
+          Remove-Item 'new & folder' -Recurse
+          $app = "$env:LOCALAPPDATA\Programs\Exile Ledger"
+          $data = "$env:LOCALAPPDATA\ExileLedger\data"
+          $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Exile Ledger.lnk'
+          $desk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Exile Ledger.lnk'
+          Check 'shortcuts' ((Test-Path $menu) -and (Test-Path $desk))
+          $deno = "$app\runtime\deno.exe"
+          Get-AuthenticodeSignature $deno | Format-List Status, @{ n = 'Signer'; e = { $_.SignerCertificate.Subject } }
+          $p = Start-Process "$app\windows\exile-ledger.cmd" '--no-open' -PassThru -WindowStyle Minimized
+          foreach ($i in 1..40) { if (Test-Path "$data\helper-token") { break }; Start-Sleep 1 }
+          Start-Sleep 4
+          & $deno run -A source\tests\windows_smoke.ts $data 27821
+          Check 'copying items' ($LASTEXITCODE -eq 0)
+          & $deno run -A "$app\windows\helper.ts" running $data 27821
+          Check 'already running is noticed' ($LASTEXITCODE -eq 0)
+          taskkill /T /F /PID $p.Id
+          Start-Sleep 2
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$app\windows\uninstall.ps1" -Data delete
+          Check 'uninstall' (-not ((Test-Path $app) -or (Test-Path $menu) -or (Test-Path $desk) -or (Test-Path $data)))
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: dist }
+      - run: |
+          test -f "ExileLedger-${GITHUB_REF_NAME#v}-windows-x64.zip"
+          gh release create "$GITHUB_REF_NAME" ExileLedger-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
+            --title "Exile Ledger ${GITHUB_REF_NAME#v}" \
+            --notes "**Windows:** download the \`windows-x64.zip\`, extract it, and run **Install**. **Linux:** download the \`linux-x64.tar.gz\`, extract it, and run \`./install.sh\`. Steps and help are in the [README](https://github.com/$GITHUB_REPOSITORY#install)."
+        env:
+          GH_TOKEN: ${{ github.token }}
