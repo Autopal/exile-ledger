@@ -80,6 +80,8 @@ jobs:
           Check 'copying items' ($LASTEXITCODE -eq 0)
           & $deno run -A "$app\windows\helper.ts" running $data 27821
           Check 'already running is noticed' ($LASTEXITCODE -eq 0)
+          $out = cmd /c "`"$app\windows\exile-ledger.cmd`" <nul" | Out-String
+          Check 'starting it again opens the page' ($LASTEXITCODE -eq 0 -and $out -notmatch 'Open this link|running')
           taskkill /T /F /PID $p.Id
           Start-Sleep 2
           powershell -NoProfile -ExecutionPolicy Bypass -File "$app\windows\uninstall.ps1" -Data delete
